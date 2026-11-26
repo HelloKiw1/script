@@ -301,7 +301,7 @@ class Janela:
         avancado.pack(fill='x', pady=(u(14), 0))
         avancado.columnconfigure(0, weight=1)
         ttk.Label(avancado, text='Espera (segundos)', style='Legenda.TLabel').grid(row=0, column=0, sticky='w', pady=(0, u(8)))
-        self.espera = tk.IntVar(value=25)
+        self.espera = tk.IntVar(value=30)
         ttk.Spinbox(avancado, from_=5, to=90, textvariable=self.espera, width=5).grid(row=0, column=1, sticky='e', padx=(u(10), 0), pady=(0, u(8)))
         ttk.Label(avancado, text='Documentos por página', style='Legenda.TLabel').grid(row=1, column=0, sticky='w')
         self.documentos = tk.IntVar(value=3)

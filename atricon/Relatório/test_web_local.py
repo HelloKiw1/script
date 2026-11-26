@@ -17,7 +17,12 @@ class TestePaginaLocal(unittest.TestCase):
     def setUp(self):
         self.app = Aplicacao()
         self.servidor = Servidor(('127.0.0.1', 0), self.app)
-        self.thread = threading.Thread(target=self.servidor.serve_forever, daemon=True)
+        def servir():
+            try:
+                self.servidor.serve_forever()
+            finally:
+                self.servidor.server_close()
+        self.thread = threading.Thread(target=servir, daemon=True)
         self.thread.start()
         self.url = f'http://127.0.0.1:{self.servidor.server_port}'
 
@@ -112,11 +117,75 @@ class TestePaginaLocal(unittest.TestCase):
         self.assertEqual(self.app.snapshot()['situacao'], 'cancelando')
         self.app.estado['situacao'] = 'cancelado'
 
+    def test_erro_apos_baixar_pdf_mostra_causa_sem_culpar_cadastro(self):
+        for percentual in (12, 59, 87):
+            with self.subTest(percentual=percentual):
+                app = Aplicacao()
+                class ProcessoComFalha:
+                    def __init__(self, opcoes, registrar, cancelar):
+                        self.registrar = registrar
+
+                    def executar(self):
+                        self.registrar(percentual, 'Processando o PDF')
+                        raise ValueError('Identificação de captura ausente ou repetida.')
+
+                with patch('web_local.Processo', ProcessoComFalha):
+                    app.executar('gerar', {'origem': 'orgao', 'orgao_indice': 0}, {})
+                estado = app.snapshot()
+                self.assertEqual(estado['situacao'], 'erro')
+                self.assertIn('Identificação de captura ausente ou repetida.', estado['etapa'])
+                self.assertNotIn('cadastro', estado['etapa'])
+
+    def test_falha_no_acesso_ao_avalia_preserva_dados_de_autenticacao(self):
+        app = Aplicacao()
+        class ProcessoComFalha:
+            def __init__(self, opcoes, registrar, cancelar):
+                self.registrar = registrar
+
+            def executar(self):
+                self.registrar(6, 'Localizando a avaliação')
+                raise ValueError('Detalhes privados de autenticação de teste')
+
+        with patch('web_local.Processo', ProcessoComFalha):
+            app.executar('gerar', {'origem': 'orgao', 'orgao_indice': 0}, {})
+        estado = app.snapshot()
+        self.assertEqual(estado['situacao'], 'erro')
+        self.assertIn('acesso ao Avalia', estado['etapa'])
+        self.assertNotIn('Detalhes privados', json.dumps(estado))
+
     def test_reabrir_reutiliza_pagina_local_existente(self):
         with patch('web_local.webbrowser.open') as abrir, \
                 patch('web_local.Servidor.serve_forever', side_effect=AssertionError('Não deve iniciar outro servidor.')):
             self.assertEqual(principal(['--porta', str(self.servidor.server_port)]), 0)
             abrir.assert_called_once_with(self.url + '/')
+
+    def test_reabrir_substitui_servidor_antigo_ocioso_na_mesma_porta(self):
+        self.app.codigo = 'versao-anterior'
+        self.app.estado.update(situacao='erro', percentual=59)
+        with patch('web_local.webbrowser.open') as abrir, \
+                patch('web_local.Servidor.serve_forever', autospec=True) as servir:
+            self.assertEqual(principal(['--porta', str(self.servidor.server_port)]), 0)
+            servir.assert_called_once()
+            novo = servir.call_args.args[0]
+            self.assertEqual(novo.server_port, self.servidor.server_port)
+            self.assertIsNot(novo.app, self.app)
+            self.assertNotEqual(novo.app.codigo, self.app.codigo)
+            abrir.assert_called_once_with(self.url + '/')
+        self.thread.join(timeout=5)
+        self.assertFalse(self.thread.is_alive())
+
+    def test_reabrir_nao_interrompe_servidor_antigo_com_execucao_ativa(self):
+        self.app.codigo = 'versao-anterior'
+        for situacao in ('executando', 'cancelando'):
+            with self.subTest(situacao=situacao):
+                self.app.estado.update(situacao=situacao, tipo='gerar')
+                with patch('web_local.webbrowser.open') as abrir, \
+                        patch.object(self.app, 'pedir_cancelamento', side_effect=AssertionError('Execução ativa deve continuar.')):
+                    self.assertEqual(principal(['--porta', str(self.servidor.server_port)]), 0)
+                    abrir.assert_called_once_with(self.url + '/')
+                self.assertTrue(self.thread.is_alive())
+                self.assertFalse(self.app.cancelar.is_set())
+        self.app.estado['situacao'] = 'inativo'
 
     def test_entrada_padrao_abre_html_em_vez_de_tkinter(self):
         from relatorio import principal as entrada

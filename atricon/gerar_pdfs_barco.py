@@ -1,4 +1,4 @@
-"""Gera relatórios Barco exclusivamente a partir dos PDFs originais da revisão.
+"""Gera relatórios Barco a partir da última etapa disponível nos PDFs originais.
 
 As categorias são conferidas na cartilha PNTP local; nenhum JSON de coleta,
 credencial ou consulta ao Avalia é necessário.
@@ -41,6 +41,7 @@ AZUL = '#0b62c4'
 AZUL_ESCURO = '#082f63'
 TEXTO = '#172033'
 CINZA = '#5c6f85'
+NOMES_ETAPAS = {'avaliacao': 'Avaliação', 'validacao': 'Validação', 'revisao': 'Revisão'}
 CORES_DOS_RESPONSAVEIS = {
     'Avaliador': ('#6d28d9', '#f3edff'),
     'Validador': ('#087f5b', '#eaf8f1'),
@@ -51,6 +52,8 @@ PALETAS = {
     'Obrigatórios': ('#93370d', '#fffaeb', '#fedf89'),
     'Recomendados': ('#067647', '#ecfdf3', '#abefc6')
 }
+ITENS_VERIFICACAO = ('Disponibilidade', 'Atualidade', 'Série Histórica', 'Gravação de Relatórios', 'Filtros de Pesquisa')
+STATUS_REPROVADOS = {'nao', 'naoatende', 'naoatendido', 'naoatendida'}
 
 
 def normalizar(valor: str) -> str:
@@ -109,17 +112,16 @@ def extrair_documento(arquivo: Path) -> dict[str, Any]:
 
 
 def preparar_documento(arquivo: Path, classificacoes: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    """Filtra apenas os subitens explicitamente reprovados na coluna Revisão."""
+    """Filtra falhas somente da etapa escolhida pelo leitor: Revisão, Validação ou Avaliação."""
     dados = extrair_documento(arquivo)
     if dados['avisos_pdf']:
         raise ValueError(f'{arquivo.name}: {dados["avisos_pdf"]}')
-    if dados['etapa_resultado'] != 'revisao':
-        return {**dados, 'reprovados': [], 'divergencias_enunciado': [], 'sem_revisao': True}
+    dados['sem_revisao'] = dados['etapa_resultado'] != 'revisao'
     evidencias = {item['criterio_id']: item for item in dados['evidencias_validacao']}
     reprovados = []
     divergencias = []
     for criterio in dados['criterios_validacao']:
-        falhas = [item['item'] for item in criterio['validacoes_revisao'] if normalizar(item['status']) in {'nao', 'naoatende', 'naoatendido', 'naoatendida'}]
+        falhas = [item['item'] for item in criterio['validacoes_resultado'] if normalizar(item['status']) in {'nao', 'naoatende', 'naoatendido', 'naoatendida'}]
         if not falhas:
             continue
         classificacao = classificacoes.get(criterio['criterio_id'])
@@ -211,56 +213,140 @@ def desenhar_pagina(tela: Any, documento: Any) -> None:
     tela.restoreState()
 
 
+def resumir_itens_verificacao(criterios: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Conta somente a etapa final dos critérios deste relatório, sem inferir outras reprovações."""
+    resumo = {item: {'item': item, 'total': 0, 'por_disponibilidade': 0, 'especificos': 0, 'avaliados': 0}
+              for item in ITENS_VERIFICACAO}
+    for criterio in criterios:
+        resultados = {normalizar(i['item']): i['status'] for i in criterio['validacoes_resultado']}
+        disponibilidade = normalizar(resultados.get('disponibilidade', '')) in STATUS_REPROVADOS
+        for nome, linha in resumo.items():
+            status = normalizar(resultados.get(normalizar(nome), ''))
+            if status in {'atende', 'sim'} | STATUS_REPROVADOS:
+                linha['avaliados'] += 1
+            if status in STATUS_REPROVADOS:
+                linha['total'] += 1
+                linha['por_disponibilidade' if disponibilidade else 'especificos'] += 1
+    return sorted((r for r in resumo.values() if r['avaliados']), key=lambda r: -r['total'])
+
+
+class GraficoItensVerificacao(Flowable):
+    """Gráfico vetorial de barras empilhadas, com totais e denominadores por item."""
+
+    def __init__(self, criterios: list[dict[str, Any]], largura: float) -> None:
+        super().__init__()
+        self.linhas = resumir_itens_verificacao(criterios)
+        self.total_criterios = len(criterios)
+        self.width = largura
+        self.height = 76 + 22 * max(1, len(self.linhas))
+
+    def draw(self) -> None:
+        tela = self.canv
+        tela.saveState()
+        tela.setFillColor(colors.HexColor(AZUL_ESCURO))
+        tela.setFont('Barco-Bold', 12)
+        tela.drawString(0, self.height - 12, 'Quais itens de verificação foram mais reprovados')
+        tela.setFont('Barco', 7.8)
+        tela.setFillColor(colors.HexColor(CINZA))
+        tela.drawString(0, self.height - 25, f'Número de critérios em que cada item foi reprovado, entre os {self.total_criterios} critérios deste relatório.')
+        for y, cor, legenda in [
+            (self.height - 40, AZUL, 'Disponibilidade reprovada (os demais itens do critério caem junto)'),
+            (self.height - 53, '#ee5909', 'Reprovação específica do item, com disponibilidade atendida'),
+        ]:
+            tela.setFillColor(colors.HexColor(cor))
+            tela.rect(0, y - 1, 7, 7, fill=1, stroke=0)
+            tela.setFillColor(colors.HexColor(TEXTO))
+            tela.setFont('Barco', 7.5)
+            tela.drawString(12, y, legenda)
+        if not self.linhas:
+            tela.drawString(0, 8, 'Nenhuma reprovação na etapa utilizada.')
+            tela.restoreState()
+            return
+        x = 112
+        largura_barras = self.width - x - 124
+        maximo = max(1, max(r['total'] for r in self.linhas))
+        tela.setStrokeColor(colors.HexColor('#bed5f2'))
+        tela.line(x, 6, x, self.height - 63)
+        for indice, linha in enumerate(self.linhas):
+            y = self.height - 79 - 22 * indice
+            tela.setFillColor(colors.HexColor(TEXTO))
+            tela.setFont('Barco', 8)
+            tela.drawRightString(x - 8, y + 3, linha['item'])
+            posicao = x
+            for campo, cor in [('por_disponibilidade', AZUL), ('especificos', '#ee5909')]:
+                quantidade = linha[campo]
+                tamanho = quantidade / maximo * largura_barras
+                if quantidade:
+                    tela.setFillColor(colors.HexColor(cor))
+                    tela.rect(posicao, y, tamanho, 14, fill=1, stroke=0)
+                    if tamanho >= 14:
+                        tela.setFillColor(colors.white)
+                        tela.setFont('Barco-Bold', 8)
+                        tela.drawCentredString(posicao + tamanho / 2, y + 3.5, str(quantidade))
+                    posicao += tamanho
+            tela.setFillColor(colors.HexColor(TEXTO))
+            tela.setFont('Barco-Bold', 8.5)
+            tela.drawString(posicao + 7, y + 3, str(linha['total']))
+            total_largura = pdfmetrics.stringWidth(str(linha['total']), 'Barco-Bold', 8.5)
+            tela.setFont('Barco', 7.4)
+            tela.setFillColor(colors.HexColor(CINZA))
+            tela.drawString(posicao + 12 + total_largura, y + 3, f'de {linha["avaliados"]} critérios avaliados')
+        tela.restoreState()
+
+
 def montar_capa(dados: dict[str, Any], estilos: dict[str, ParagraphStyle], logos: dict[str, Path], largura: float) -> list[Any]:
-    """Apresenta órgão, escopo e totais sem listar itens aprovados."""
+    """Apresenta órgão, categorias, responsáveis e gráfico na primeira página."""
+    estilos = {**estilos,
+               'pequeno': ParagraphStyle('capaPequeno', parent=estilos['pequeno'], fontSize=7.5, leading=10, spaceAfter=4),
+               'link': ParagraphStyle('capaLink', parent=estilos['link'], fontSize=7.5, leading=10, spaceAfter=4),
+               'chamada': ParagraphStyle('capaChamada', parent=estilos['chamada'], fontSize=9, leading=11, spaceAfter=9),
+               'titulo': ParagraphStyle('capaTitulo', parent=estilos['titulo'], fontSize=24, leading=28, spaceAfter=10),
+               'entidade': ParagraphStyle('capaEntidade', parent=estilos['entidade'], fontSize=15, leading=19, spaceAfter=9)}
     imagem = ImagemPIL.open(logos['capa'])
-    logo = Image(str(logos['capa']), width=64 * mm, height=64 * mm * imagem.height / imagem.width, hAlign='LEFT')
-    chamada = dados.get('_aviso_editorial') or 'PNTP 2026 | RESULTADO DA REVISÃO'
-    conteudo = [Spacer(1, 8 * mm), logo, Spacer(1, 12 * mm), Paragraph(escape(chamada), estilos['chamada']), Paragraph('Relatório de itens<br/>não atendidos', estilos['titulo']), Paragraph(escape(dados['entidade_pdf']), estilos['entidade'])]
-    meta = f'Questionário {dados["questionario_id"]} | Status da fonte: {dados.get("status_pdf", "Não informado")}'
+    logo = Image(str(logos['capa']), width=46 * mm, height=46 * mm * imagem.height / imagem.width, hAlign='LEFT')
+    etapa = NOMES_ETAPAS[dados['etapa_resultado']]
+    chamada = dados.get('_aviso_editorial') or 'PNTP 2026 | RESULTADO DA ' + etapa.upper()
+    conteudo = [logo, Spacer(1, 4 * mm), Paragraph(escape(chamada), estilos['chamada']), Paragraph('Relatório de itens<br/>não atendidos', estilos['titulo']), Paragraph(escape(dados['entidade_pdf']), estilos['entidade'])]
+    meta = f'Questionário {dados["questionario_id"]} | Status da fonte: {dados.get("status_pdf", "Não informado")} | Etapa utilizada: {etapa}'
     conteudo.append(Paragraph(escape(meta), estilos['pequeno']))
     if dados.get('porcentagem'):
         conteudo.append(Paragraph(f'Índice de transparência informado no PDF: <b>{escape(dados["porcentagem"])}</b> | {escape(dados.get("classificacao_pdf", ""))}', estilos['pequeno']))
-    conteudo.append(Spacer(1, 8 * mm))
-    if dados.get('sem_revisao'):
-        aviso = '<b>Revisão não informada no PDF original.</b><br/><br/>O documento apresenta somente ' + ('Avaliação e Validação' if dados['etapa_resultado'] == 'validacao' else 'Avaliação') + '. Não é possível identificar itens reprovados na Revisão a partir desta fonte. Este relatório não substitui a Revisão pelo resultado de outra etapa.'
-        caixa = Table([[Paragraph(aviso, estilos['texto'])]], colWidths=[largura])
-        caixa.setStyle(TableStyle([('BACKGROUND', (0, 0), (-1, -1), colors.HexColor('#fffaeb')), ('BOX', (0, 0), (-1, -1), .7, colors.HexColor('#fedf89')), ('LEFTPADDING', (0, 0), (-1, -1), 13), ('RIGHTPADDING', (0, 0), (-1, -1), 13), ('TOPPADDING', (0, 0), (-1, -1), 12), ('BOTTOMPADDING', (0, 0), (-1, -1), 9)]))
-        conteudo.extend([caixa, Spacer(1, 9 * mm)])
-    else:
-        reprovados = dados['reprovados']
-        essenciais = sum(criterio['categoria'] == 'Essenciais' for criterio in reprovados)
-        estatisticas = [[Paragraph(f'<font size="22" color="{AZUL_ESCURO}"><b>{valor}</b></font><br/><br/>{rotulo}', estilos['pequeno']) for valor, rotulo in [(len(reprovados), 'critérios com falhas'), (essenciais, 'critérios essenciais')]]]
-        quadro = Table(estatisticas, colWidths=[largura / 2] * 2)
-        quadro.setStyle(TableStyle([('BACKGROUND', (0, 0), (-1, -1), colors.HexColor('#eaf3ff')), ('BOX', (0, 0), (-1, -1), .6, colors.HexColor('#bed5f2')), ('LEFTPADDING', (0, 0), (-1, -1), 12), ('TOPPADDING', (0, 0), (-1, -1), 16), ('BOTTOMPADDING', (0, 0), (-1, -1), 14)]))
-        conteudo.extend([quadro, Spacer(1, 6 * mm)])
-        escopo_atual = ' Inclui também capturas atuais do portal, com data e link de consulta.' if dados.get('_capturas_atuais') else ' As capturas atuais do portal ainda estão pendentes.' if dados.get('_aviso_editorial') else ''
-        conteudo.append(Paragraph('Inclui somente subitens marcados como “Não atende” na coluna Revisão(Ultima Etapa da Avaliação). Os enunciados, comentários, links e imagens da revisão foram extraídos do PDF original, encontrado no site da Atricon.' + escopo_atual, estilos['pequeno']))
-        conteudo.append(Spacer(1, 5))
-        categorias = [
-            Paragraph('<font color="#b42318"><b>Essenciais:</b></font> precisam ter <b>100% de atendimento</b>. Se qualquer essencial falhar, o órgão <b>não recebe selo</b>, mesmo com nota geral alta.', estilos['pequeno']),
-            Paragraph('<font color="#93370d"><b>Obrigatórios:</b></font> são exigências de divulgação previstas em leis e normas. As falhas reduzem a nota e influenciam a classificação do portal.', estilos['pequeno']),
-            Paragraph('<font color="#067647"><b>Recomendados:</b></font> são boas práticas de transparência. Também contam na pontuação e ajudam a melhorar a classificação.', estilos['pequeno']),
-        ]
-        responsaveis = [
-            Paragraph(f'<font color="{CORES_DOS_RESPONSAVEIS["Avaliador"][0]}"><b>Avaliador:</b></font> responsável do órgão pela avaliação do site. Faz a avaliação inicial, envia links e imagens e responde aos apontamentos.', ParagraphStyle('papelAvaliador', parent=estilos['pequeno'], backColor=colors.HexColor(CORES_DOS_RESPONSAVEIS['Avaliador'][1]), borderPadding=2)),
-            Paragraph(f'<font color="{CORES_DOS_RESPONSAVEIS["Validador"][0]}"><b>Validador:</b></font> equipe do <b>TCE do Tocantins (TCE-TO)</b>. Confere as informações e evidências enviadas e valida ou contesta o atendimento dos critérios.', ParagraphStyle('papelValidador', parent=estilos['pequeno'], backColor=colors.HexColor(CORES_DOS_RESPONSAVEIS['Validador'][1]), borderPadding=2)),
-            Paragraph(f'<font color="{CORES_DOS_RESPONSAVEIS["Revisor"][0]}"><b>Revisor:</b></font> equipe de Tribunal de Contas designada pela Atricon, que pode ser de <b>outro estado</b>. Reconfere as evidências e o resultado da validação na revisão nacional.', ParagraphStyle('papelRevisor', parent=estilos['pequeno'], backColor=colors.HexColor(CORES_DOS_RESPONSAVEIS['Revisor'][1]), borderPadding=2)),
-        ]
-        explicacoes = Table([
-            [Paragraph(f'<font color="{AZUL_ESCURO}"><b>Como funcionam as categorias</b></font>', estilos['pequeno']), '', Paragraph(f'<font color="{AZUL_ESCURO}"><b>Quem faz cada etapa</b></font>', estilos['pequeno'])],
-            [categorias, '', responsaveis],
-        ], colWidths=[(largura - 18) / 2, 18, (largura - 18) / 2])
-        explicacoes.setStyle(TableStyle([
-            ('VALIGN', (0, 0), (-1, -1), 'TOP'),
-            ('LEFTPADDING', (0, 0), (-1, -1), 0),
-            ('RIGHTPADDING', (0, 0), (-1, -1), 0),
-            ('TOPPADDING', (0, 0), (-1, -1), 0),
-            ('BOTTOMPADDING', (0, 0), (-1, -1), 5),
-        ]))
-        conteudo.append(explicacoes)
-        conteudo.append(Paragraph('O selo também depende da nota geral e das etapas de validação e controle de qualidade. Fontes: <link href="https://radardatransparencia.atricon.org.br/pdf/Cartilha-PNTP-2026.pdf" color="' + AZUL + '"><u>Cartilha PNTP 2026</u></link> (categorias, páginas 40 a 43) e <link href="https://atricon.org.br/blog/pntp-2026-entra-na-etapa-de-garantia-da-qualidade-confira-os-proximos-passos/" color="' + AZUL + '"><u>orientações da Atricon sobre a revisão</u></link>.', estilos['pequeno']))
+    conteudo.append(Spacer(1, 2 * mm))
+    reprovados = dados['reprovados']
+    essenciais = sum(criterio['categoria'] == 'Essenciais' for criterio in reprovados)
+    estatisticas = [[Paragraph(f'<font size="16" color="{AZUL_ESCURO}"><b>{valor}</b></font><br/>{rotulo}', estilos['pequeno']) for valor, rotulo in [(len(reprovados), 'critérios com falhas'), (essenciais, 'critérios essenciais')]]]
+    quadro = Table(estatisticas, colWidths=[largura / 2] * 2)
+    quadro.setStyle(TableStyle([('BACKGROUND', (0, 0), (-1, -1), colors.HexColor('#eaf3ff')), ('BOX', (0, 0), (-1, -1), .6, colors.HexColor('#bed5f2')), ('LEFTPADDING', (0, 0), (-1, -1), 12), ('TOPPADDING', (0, 0), (-1, -1), 9), ('BOTTOMPADDING', (0, 0), (-1, -1), 8)]))
+    conteudo.extend([quadro, Spacer(1, 3 * mm)])
+    escopo_atual = ' Inclui também capturas atuais do portal, com data e link de consulta.' if dados.get('_capturas_atuais') else ' As capturas atuais do portal ainda estão pendentes.' if dados.get('_aviso_editorial') else ''
+    motivo = 'Revisão ausente no documento; considerada a última etapa disponível. ' if dados.get('sem_revisao') else ''
+    conteudo.append(Paragraph(motivo + f'Inclui os critérios com ao menos um item marcado como “Não atende” na etapa {etapa}. As tabelas preservam as respostas de todas as etapas disponíveis. Histórico, comentários, links e imagens foram extraídos do PDF original do Avalia.' + escopo_atual, estilos['pequeno']))
+    conteudo.append(Spacer(1, 5))
+    categorias = [
+        Paragraph('<font color="#b42318"><b>Essenciais:</b></font> precisam ter <b>100% de atendimento</b>. Se qualquer essencial falhar, o órgão <b>não recebe selo</b>, mesmo com nota geral alta.', estilos['pequeno']),
+        Paragraph('<font color="#93370d"><b>Obrigatórios:</b></font> são exigências de divulgação previstas em leis e normas. As falhas reduzem a nota e influenciam a classificação do portal.', estilos['pequeno']),
+        Paragraph('<font color="#067647"><b>Recomendados:</b></font> são boas práticas de transparência. Também contam na pontuação e ajudam a melhorar a classificação.', estilos['pequeno']),
+    ]
+    responsaveis = [
+        Paragraph(f'<font color="{CORES_DOS_RESPONSAVEIS["Avaliador"][0]}"><b>Avaliador:</b></font> responsável do órgão pela avaliação do site. Faz a avaliação inicial, envia links e imagens e responde aos apontamentos.', ParagraphStyle('papelAvaliador', parent=estilos['pequeno'], backColor=colors.HexColor(CORES_DOS_RESPONSAVEIS['Avaliador'][1]), borderPadding=2)),
+        Paragraph(f'<font color="{CORES_DOS_RESPONSAVEIS["Validador"][0]}"><b>Validador:</b></font> equipe do <b>TCE do Tocantins (TCE-TO)</b>. Confere as informações e evidências enviadas e valida ou contesta o atendimento dos critérios.', ParagraphStyle('papelValidador', parent=estilos['pequeno'], backColor=colors.HexColor(CORES_DOS_RESPONSAVEIS['Validador'][1]), borderPadding=2)),
+        Paragraph(f'<font color="{CORES_DOS_RESPONSAVEIS["Revisor"][0]}"><b>Revisor:</b></font> equipe de Tribunal de Contas designada pela Atricon, que pode ser de <b>outro estado</b>. Reconfere as evidências e o resultado da validação na revisão nacional.', ParagraphStyle('papelRevisor', parent=estilos['pequeno'], backColor=colors.HexColor(CORES_DOS_RESPONSAVEIS['Revisor'][1]), borderPadding=2)),
+    ]
+    explicacoes = Table([
+        [Paragraph(f'<font color="{AZUL_ESCURO}"><b>Como funcionam as categorias</b></font>', estilos['pequeno']), '', Paragraph(f'<font color="{AZUL_ESCURO}"><b>Quem faz cada etapa</b></font>', estilos['pequeno'])],
+        [categorias, '', responsaveis],
+    ], colWidths=[(largura - 18) / 2, 18, (largura - 18) / 2])
+    explicacoes.setStyle(TableStyle([
+        ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+        ('LEFTPADDING', (0, 0), (-1, -1), 0),
+        ('RIGHTPADDING', (0, 0), (-1, -1), 0),
+        ('TOPPADDING', (0, 0), (-1, -1), 0),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 5),
+    ]))
+    conteudo.append(explicacoes)
+    conteudo.append(Paragraph('O selo também depende da nota geral e das etapas de validação e controle de qualidade. Fontes: <link href="https://radardatransparencia.atricon.org.br/pdf/Cartilha-PNTP-2026.pdf" color="' + AZUL + '"><u>Cartilha PNTP 2026</u></link> (categorias, páginas 40 a 43) e <link href="https://atricon.org.br/blog/pntp-2026-entra-na-etapa-de-garantia-da-qualidade-confira-os-proximos-passos/" color="' + AZUL + '"><u>orientações da Atricon sobre a revisão</u></link>.', estilos['pequeno']))
     conteudo.extend([criar_link('Abrir relatório no Avalia (pode exigir acesso)', f'https://avalia.atricon.org.br/questionarios/{dados["questionario_id"]}/pdf/', estilos), Paragraph('Gerado em ' + datetime.now().strftime('%d/%m/%Y') + ' | Barco Digital Sistemas', estilos['pequeno'])])
+    conteudo.extend([Spacer(1, 7), GraficoItensVerificacao(reprovados, largura)])
     return conteudo
 
 
@@ -560,8 +646,7 @@ def montar_situacao_atual(dados: dict[str, Any], criterio: dict[str, Any], estil
     """Apresenta as telas atuais em caixas azuis após o comentário do Barco."""
     identificador = criterio['criterio_id']
     capturas = dados['_capturas_atuais'].get(identificador, [])
-    if not capturas:
-        return []
+    pedidos = [p for p in dados.get('_solicitacoes_captura', []) if p['criterio_id'] == identificador]
     titulo = ParagraphStyle('tituloAtual', parent=estilos['texto'], fontName='Barco-Bold', fontSize=10, leading=14, textColor=colors.white, spaceBefore=0, spaceAfter=7)
     pequeno = ParagraphStyle('legendaAtual', parent=estilos['pequeno'], textColor=colors.white, spaceAfter=7)
     estilo_caixa = TableStyle([('BACKGROUND', (0, 0), (-1, -1), colors.HexColor(AZUL)), ('LEFTPADDING', (0, 0), (-1, -1), 12), ('RIGHTPADDING', (0, 0), (-1, -1), 12), ('TOPPADDING', (0, 0), (-1, -1), 11), ('BOTTOMPADDING', (0, 0), (-1, -1), 6)])
@@ -582,6 +667,16 @@ def montar_situacao_atual(dados: dict[str, Any], criterio: dict[str, Any], estil
         caixa = Table([[bloco]], colWidths=[largura])
         caixa.setStyle(estilo_caixa)
         conteudo.extend([KeepTogether([caixa]), Spacer(1, 8)])
+    if not capturas and not pedidos:
+        pedidos = [{'titulo': 'Foto atual não disponível', 'motivo': 'Não há foto atual do portal incorporada a este critério.', 'url': ''}]
+    for pedido in pedidos:
+        bloco = [Paragraph('Foto manual necessária', titulo), Paragraph(escape(pedido['motivo']), pequeno),
+                 Paragraph('Abra o item no portal, espere terminar de carregar e tire uma foto. Envie essa imagem junto com o prompt à IA para complementar o relatório.', pequeno)]
+        if pedido.get('url'):
+            bloco.append(Paragraph('<link href="' + escape(pedido['url'], quote=True) + '" color="#ffffff"><u>Abrir item para tirar a foto</u></link>', pequeno))
+        caixa = Table([[bloco]], colWidths=[largura])
+        caixa.setStyle(estilo_caixa)
+        conteudo.extend([KeepTogether([caixa]), Spacer(1, 8)])
     return conteudo
 
 
@@ -596,8 +691,40 @@ def montar_explicacao(criterio: dict[str, Any], explicacao: str, estilos: dict[s
     return caixa
 
 
+def montar_tabela_verificacao(criterio: dict[str, Any], estilos: dict[str, ParagraphStyle], largura: float,
+                             etapas: list[str] | None = None) -> Table:
+    """Preserva respostas de cada etapa e pinta somente as células reprovadas de vermelho."""
+    etapas = etapas or [e for e in NOMES_ETAPAS if criterio.get(f'validacoes_{e}')]
+    resultados = {etapa: {i['item']: i['status'] for i in criterio.get(f'validacoes_{etapa}', [])} for etapa in etapas}
+    itens = list(dict.fromkeys(i['item'] for etapa in etapas for i in criterio.get(f'validacoes_{etapa}', [])))
+    if not etapas or not itens:
+        raise ValueError(f'Tabela de verificação ausente: {criterio["criterio_id"]}')
+    estilo = ParagraphStyle('celulaVerificacao', parent=estilos['texto'], fontSize=9, leading=12, spaceAfter=0)
+    cabecalho = ParagraphStyle('cabecalhoVerificacao', parent=estilo, fontName='Barco-Bold', alignment=1)
+    resposta = ParagraphStyle('respostaVerificacao', parent=estilo, alignment=1)
+    reprovada = ParagraphStyle('respostaReprovada', parent=resposta, fontName='Barco-Bold', textColor=colors.HexColor('#b42318'))
+    linhas = [[Paragraph('Item de Verificação', cabecalho), *[Paragraph(NOMES_ETAPAS[e], cabecalho) for e in etapas]]]
+    comandos = [('GRID', (0, 0), (-1, -1), .5, colors.HexColor('#a6afbb')),
+                ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#f3f6fa')), ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+                ('TOPPADDING', (0, 0), (-1, -1), 7), ('BOTTOMPADDING', (0, 0), (-1, -1), 7),
+                ('LEFTPADDING', (0, 0), (-1, -1), 7), ('RIGHTPADDING', (0, 0), (-1, -1), 7)]
+    for indice, item in enumerate(itens, 1):
+        linha = [Paragraph(escape(item), estilo)]
+        for coluna, etapa in enumerate(etapas, 1):
+            status = resultados[etapa].get(item, 'Não informado')
+            falhou = normalizar(status) in STATUS_REPROVADOS
+            linha.append(Paragraph(escape(status), reprovada if falhou else resposta))
+            if falhou:
+                comandos.append(('BACKGROUND', (coluna, indice), (coluna, indice), colors.HexColor('#fee2e2')))
+        linhas.append(linha)
+    largura_etapa = 76
+    tabela = Table(linhas, colWidths=[largura - largura_etapa * len(etapas), *[largura_etapa] * len(etapas)], repeatRows=1)
+    tabela.setStyle(TableStyle(comandos))
+    return tabela
+
+
 def montar_criterio(dados: dict[str, Any], criterio: dict[str, Any], documento: Any, estilos: dict[str, ParagraphStyle], largura: float) -> list[Any]:
-    """Monta a ficha de um critério sem expor subitens aprovados."""
+    """Monta a ficha com tabela de todas as etapas, histórico completo e comentário."""
     cor, fundo, borda = PALETAS[criterio['categoria']]
     limites = delimitar_criterio(documento, dados, criterio)
     categoria = Paragraph(f'<font color="{cor}">{escape(criterio["categoria"])}</font>', estilos['tag'])
@@ -609,7 +736,10 @@ def montar_criterio(dados: dict[str, Any], criterio: dict[str, Any], documento: 
         raise ValueError(f'Nenhuma evidência original encontrada para o critério {criterio["criterio_id"]}')
     numero, recorte = blocos[0]
     primeira_evidencia = EvidenciaOriginal(numero, recorte, largura, dados['_posicoes_evidencias'], criterio['criterio_id'])
-    conteudo = [KeepTogether([DestinoDoCriterio(criterio['criterio_id'], dados['_destinos_criterios']), Paragraph(escape(criterio['titulo']).upper(), estilos['dimensao']), cabecalho, Spacer(1, 6), Paragraph('Evidências do Critério', estilos['mensagem']), primeira_evidencia]), Spacer(1, 8)]
+    etapas = [e for e in NOMES_ETAPAS if any(c.get(f'validacoes_{e}') for c in dados['criterios_validacao'])]
+    tabela = montar_tabela_verificacao(criterio, estilos, largura, etapas)
+    conteudo = [KeepTogether([DestinoDoCriterio(criterio['criterio_id'], dados['_destinos_criterios']), Paragraph(escape(criterio['titulo']).upper(), estilos['dimensao']), cabecalho, Spacer(1, 10), tabela]),
+                Spacer(1, 6), Paragraph('Evidências do Critério', estilos['mensagem']), primeira_evidencia, Spacer(1, 8)]
     for numero, recorte in blocos[1:-1]:
         conteudo.append(EvidenciaOriginal(numero, recorte, largura, dados['_posicoes_evidencias'], criterio['criterio_id']))
         conteudo.append(Spacer(1, 8))
@@ -642,7 +772,8 @@ def gerar_documentos(resultados: list[dict[str, Any]], destino: Path | None = No
         dados['_explicacoes'] = carregar_explicacoes(dados)
         dados['_capturas_atuais'] = carregar_capturas_atuais(dados)
         caminho = destino / Path(dados['arquivo_origem']).name
-        relatorio = BaseDocTemplate(str(caminho), pagesize=A4, title='PNTP 2026 - ' + dados['entidade_pdf'] + ' - Itens não atendidos na revisão', author='Barco Digital Sistemas', subject='Reprovados na Revisão; categorias da Cartilha PNTP 2026', leftMargin=16 * mm, rightMargin=16 * mm, topMargin=28 * mm, bottomMargin=19 * mm, pageCompression=1)
+        etapa = NOMES_ETAPAS[dados['etapa_resultado']]
+        relatorio = BaseDocTemplate(str(caminho), pagesize=A4, title='PNTP 2026 - ' + dados['entidade_pdf'] + ' - Itens não atendidos na ' + etapa, author='Barco Digital Sistemas', subject=f'Reprovados na {etapa}; categorias da Cartilha PNTP 2026', leftMargin=16 * mm, rightMargin=16 * mm, topMargin=28 * mm, bottomMargin=19 * mm, pageCompression=1)
         relatorio.logos = logos
         relatorio.dados = dados
         quadro = Frame(16 * mm, 19 * mm, largura, A4[1] - 47 * mm, leftPadding=0, rightPadding=0, topPadding=0, bottomPadding=0)
@@ -652,16 +783,15 @@ def gerar_documentos(resultados: list[dict[str, Any]], destino: Path | None = No
         dados['_destinos_criterios'] = {}
         dados['_linhas_sumario'] = []
         conteudo = montar_capa(dados, estilos, logos, largura)
-        if not dados.get('sem_revisao'):
-            conteudo.extend([PageBreak(), *montar_sumario(dados, estilos, largura)])
-            conteudo.extend([PageBreak(), Paragraph('Itens não atendidos na Revisão', estilos['secao'])])
-            if not dados['reprovados']:
-                conteudo.append(Paragraph('Nenhum subitem marcado como “Não atende” na coluna Revisão do PDF original.', estilos['texto']))
-            with pymupdf.open(dados['arquivo_origem']) as documento:
-                for indice_criterio, criterio in enumerate(dados['reprovados']):
-                    if indice_criterio:
-                        conteudo.append(PageBreak())
-                    conteudo.extend(montar_criterio(dados, criterio, documento, estilos, largura))
+        conteudo.extend([PageBreak(), *montar_sumario(dados, estilos, largura)])
+        conteudo.extend([PageBreak(), Paragraph('Itens não atendidos na ' + etapa, estilos['secao'])])
+        if not dados['reprovados']:
+            conteudo.append(Paragraph(f'Nenhum subitem marcado como “Não atende” na etapa {etapa} do PDF original.', estilos['texto']))
+        with pymupdf.open(dados['arquivo_origem']) as documento:
+            for indice_criterio, criterio in enumerate(dados['reprovados']):
+                if indice_criterio:
+                    conteudo.append(PageBreak())
+                conteudo.extend(montar_criterio(dados, criterio, documento, estilos, largura))
         while conteudo and isinstance(conteudo[-1], Spacer):
             conteudo.pop()
         relatorio.build(conteudo)

@@ -2,13 +2,16 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import sys
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -27,10 +30,27 @@ MAX_MEMORIA = 300 * 1024 * 1024
 ESTATICOS = PASTA / 'web'
 
 
+def assinatura_codigo() -> str:
+    """Identifica o código lido na abertura, sem incluir cadastros ou credenciais."""
+    arquivos = [PASTA / nome for nome in (
+        'ambiente.py', 'web_local.py', 'relatorio.py', 'motor.py', 'capturador.py',
+        'pacote_codex.py', 'revisao_ia.py')]
+    arquivos.extend(ATRICON / nome for nome in ('gerar_pdfs_barco.py', 'coletor_atricon.py'))
+    resumo = hashlib.sha256()
+    for arquivo in arquivos:
+        resumo.update(arquivo.name.encode())
+        resumo.update(arquivo.read_bytes())
+    return resumo.hexdigest()
+
+
+CODIGO_CARREGADO = assinatura_codigo()
+
+
 class Aplicacao:
     """Mantém a sessão em memória e executa somente um processamento por vez."""
 
     def __init__(self) -> None:
+        self.codigo = CODIGO_CARREGADO
         self.token = secrets.token_urlsafe(32)
         self.lock = threading.RLock()
         self.cancelar = threading.Event()
@@ -143,7 +163,7 @@ class Aplicacao:
                     continue
                 if envios.get(dados.get(chave), {}).get('tipo') != tipo:
                     raise ValueError('Selecione o prompt e a resposta JSON preenchida pelo Codex.')
-        espera, documentos = int(dados.get('espera', 25)), int(dados.get('documentos', 3))
+        espera, documentos = int(dados.get('espera', 30)), int(dados.get('documentos', 3))
         if not 5 <= espera <= 90 or not 0 <= documentos <= 10:
             raise ValueError('Use espera entre 5 e 90 segundos e de 0 a 10 documentos por página.')
         destino = str(dados.get('destino', '')).strip()
@@ -185,7 +205,7 @@ class Aplicacao:
                         return caminho
                     opcoes = Opcoes(destino=Path(dados.get('destino') or ENTRADA / 'barco'),
                                     navegador_visivel=bool(dados.get('visivel', False)),
-                                    espera=int(dados.get('espera', 25)), documentos_pagina=int(dados.get('documentos', 3)),
+                                    espera=int(dados.get('espera', 30)), documentos_pagina=int(dados.get('documentos', 3)),
                                     capturar=bool(dados.get('capturar', True)))
                     if tipo == 'importar' and dados.get('usar_ultimo'):
                         opcoes.arquivo = Path(self.ultimo_resultado['origem'])
@@ -213,7 +233,9 @@ class Aplicacao:
                 self.estado.update(situacao='cancelado', etapa=str(erro))
         except Exception as erro:
             mensagem = str(erro)
-            if dados.get('origem') == 'orgao':
+            # Após iniciar a leitura do PDF, a falha já pertence ao processamento.
+            # Somente erros do acesso autenticado precisam da mensagem protegida.
+            if dados.get('origem') == 'orgao' and self.snapshot()['percentual'] < 12:
                 mensagem = 'Não foi possível concluir a coleta deste órgão. Confira o cadastro, o acesso ao Avalia e a conexão.'
             self.registrar(None, mensagem)
             with self.lock:
@@ -290,7 +312,7 @@ class Requisicao(BaseHTTPRequestHandler):
             self.verificar(privado=url.path.startswith('/api/') and url.path != '/api/ping')
             app = self.server.app
             if url.path == '/api/ping':
-                return self.json({'aplicacao': 'barco-relatorio-local', 'versao': 1})
+                return self.json({'aplicacao': 'barco-relatorio-local', 'versao': 1, 'codigo': app.codigo})
             if url.path == '/api/config':
                 return self.json(app.configuracao())
             if url.path == '/api/status':
@@ -367,6 +389,27 @@ class Requisicao(BaseHTTPRequestHandler):
             self.json({'erro': str(erro)}, 400)
 
 
+def encerrar_instancia_antiga(endereco: str, existente: dict) -> bool:
+    """Substitui uma versão antiga ociosa; preserva qualquer execução em andamento."""
+    if existente.get('codigo') == CODIGO_CARREGADO:
+        return False
+    with urllib.request.urlopen(endereco + '/', timeout=2) as resposta:
+        pagina = resposta.read().decode('utf-8')
+    token = re.search(r'<meta name="app-token" content="([^"]+)"', pagina)
+    if not token:
+        return False
+    cabecalhos = {'X-Barco-Token': token.group(1)}
+    consulta = urllib.request.Request(endereco + '/api/status', headers=cabecalhos)
+    with urllib.request.urlopen(consulta, timeout=2) as resposta:
+        estado = json.load(resposta)
+    if estado.get('situacao') not in {'inativo', 'erro', 'cancelado', 'concluido'}:
+        return False
+    pedido = urllib.request.Request(endereco + '/api/encerrar', data=b'{}',
+                                    headers={**cabecalhos, 'Content-Type': 'application/json'})
+    with urllib.request.urlopen(pedido, timeout=2) as resposta:
+        return json.load(resposta).get('ok') is True
+
+
 def principal(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--porta', type=int, default=8765)
@@ -375,16 +418,32 @@ def principal(argv: list[str] | None = None) -> int:
     try:
         servidor = Servidor(('127.0.0.1', args.porta))
     except OSError:
+        reiniciando = False
+        endereco = f'http://127.0.0.1:{args.porta}'
         try:
-            with urllib.request.urlopen(f'http://127.0.0.1:{args.porta}/api/ping', timeout=2) as resposta:
+            with urllib.request.urlopen(endereco + '/api/ping', timeout=2) as resposta:
                 existente = json.load(resposta)
             if existente.get('aplicacao') == 'barco-relatorio-local':
-                if not args.nao_abrir:
-                    webbrowser.open(f'http://127.0.0.1:{args.porta}/')
-                return 0
+                reiniciando = encerrar_instancia_antiga(endereco, existente)
+                if not reiniciando:
+                    if not args.nao_abrir:
+                        webbrowser.open(endereco + '/')
+                    return 0
         except (OSError, ValueError, urllib.error.URLError):
             pass
-        servidor = Servidor(('127.0.0.1', 0))
+        if reiniciando:
+            # O encerramento HTTP é cooperativo; aguarda a liberação da mesma porta.
+            limite = time.monotonic() + 5
+            while True:
+                try:
+                    servidor = Servidor(('127.0.0.1', args.porta))
+                    break
+                except OSError:
+                    if time.monotonic() >= limite:
+                        raise OSError('O servidor antigo está encerrando. Abra o programa novamente.') from None
+                    time.sleep(.1)
+        else:
+            servidor = Servidor(('127.0.0.1', 0))
     endereco = f'http://127.0.0.1:{servidor.server_port}/'
     if sys.stdout is not None:
         print('Relatórios Barco Digital: ' + endereco, flush=True)

@@ -16,17 +16,29 @@ atual é uma fonte separada, com data e endereço reais de consulta.
 
 ## Trabalho que já foi feito pelo programa
 
-- Seleção exclusiva de critérios com ao menos um “Não atende” na coluna
-  Revisão, sem substituir revisão ausente por avaliação ou validação.
+- Seleção de critérios com ao menos um “Não atende” na última etapa
+  disponível: Revisão; sem Revisão, Validação; sem ambas, Avaliação.
+  A etapa utilizada está em `contexto.etapa_resultado`. Use somente os
+  resultados dessa etapa, sem preencher lacunas com resultados anteriores.
+  Preserve o histórico das etapas e atribua cada decisão ao responsável real.
 - Categorias da Cartilha PNTP 2026, conferidas pelo enunciado.
 - Histórico completo na ordem original: links, comentários, fotos, datas,
   horários, identificação de Avaliador, Validador e Revisor; continuação de
   imagens e comentários em outra página também deve permanecer.
+- Tabela Item de Verificação em cada critério, com as respostas separadas de
+  Avaliação, Validação e Revisão disponíveis no original. As células com
+  Não atende ficam vermelhas. Preserve respostas aprovadas, não aplicáveis e
+  lacunas, sem copiar a resposta de uma etapa para preencher outra.
 - Capa com símbolo oficial, categorias e funções lado a lado. Essenciais
   exigem 100% de atendimento para selo; Obrigatórios são exigências legais;
   Recomendados são boas práticas e também contam na nota. Avaliador é o
   responsável do órgão; Validador é o TCE-TO; Revisor é o Tribunal de Contas
   designado pela Atricon, que pode ser de outro estado.
+- Gráfico no fim da primeira página: Quais itens de verificação foram mais
+  reprovados. Conta somente a etapa utilizada nos critérios deste relatório.
+  Azul identifica falhas em critérios com disponibilidade reprovada; laranja
+  identifica falha específica do item com disponibilidade atendida. Os totais
+  e os denominadores devem corresponder às tabelas, sem inferir reprovações.
 - Sumário na segunda página com links internos, somente número, categoria
   e página, sem barras verticais ou enunciado.
 - Cores de categoria: Essencial vermelho, Obrigatório laranja, Recomendado
@@ -34,9 +46,25 @@ atual é uma fonte separada, com data e endereço reais de consulta.
 - Caixa azul `Por que não foi atendido? - Critério X.Y`, identificada como
   `Comentário do Barco Digital`. Depois vem `Situação atual do portal`,
   também azul, com capturas reais, data, legenda e link clicável.
-- Não incluir tabela de subitens não atendidos, contagem de subitens,
+- Não incluir uma segunda tabela contendo somente os subitens reprovados,
   “Abrir PDF Original”, “Links presentes no critério original”, a palavra
   “script” no texto ao leitor ou introduções genéricas antes das capturas.
+
+## Carregamento e fotos complementares
+
+A coleta espera o item terminar de carregar, por até 30 segundos por padrão.
+Uma tela com Buscando documentos, Carregando ou indicador de espera não é
+registrada como foto válida. Se o prazo acabar, o PDF e este prompt avisam
+qual item ficou sem foto e fornecem o endereço para o usuário capturar.
+
+Quando houver `contexto.solicitacoes_captura`, peça ao usuário as fotos dos
+itens indicados junto com o prompt. Examine as imagens fornecidas e
+incorpore-as ao PDF com origem e legenda corretas. Não apresente uma foto
+do usuário como se tivesse sido tirada na hora da tentativa automática.
+Uma listagem carregada resolve a limitação de carregamento, mas não prova
+o conteúdo de documentos que não foram abertos nem sua vigência. Se a foto
+não for fornecida, conserve a pendência. Nunca use falta de captura como
+prova de inexistência de dados.
 
 ## Sua análise, critério por critério
 

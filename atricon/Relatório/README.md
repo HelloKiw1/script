@@ -19,7 +19,10 @@ Os arquivos de entrada, o código e as dependências do programa são preservado
 A interface é HTML, CSS e JavaScript, sem Node, instalação de frontend ou
 janela do Tkinter. O Python continua responsável pela geração do PDF em
 segundo plano. O serviço aceita conexões somente deste computador. Abrir
-`iniciar.bat` novamente reutiliza a página que já estiver rodando.
+`iniciar.bat` novamente reutiliza a página que já estiver rodando. Se o código
+foi atualizado, uma versão antiga parada é encerrada e substituída na mesma
+porta. Uma execução em andamento é preservada; reabra o programa após ela
+terminar para carregar a atualização.
 
 Use o botão de encerrar no cabeçalho para parar o serviço. Se houver uma
 geração em andamento, o serviço aguarda o cancelamento e a limpeza dos
@@ -86,10 +89,24 @@ e conserva os textos extraídos e as pendências correspondentes.
 
 ## Conteúdo e conferência do relatório
 
-- Usa somente critérios com “Não atende” na Revisão do PDF original.
+- Usa somente os critérios com “Não atende” na última etapa disponível:
+  Revisão; quando ela não existir, Validação; sem ambas, Avaliação.
+  A capa, os títulos e o prompt identificam a etapa utilizada, sem misturar
+  resultados de etapas anteriores.
 - Confere categorias e enunciados na Cartilha PNTP 2026.
 - Mantém o histórico, as imagens, os links e a ordem das etapas.
+- Preserva a tabela Item de Verificação com as respostas de todas as etapas
+  disponíveis, destacando em vermelho somente as células Não atende.
 - Inclui capa, sumário clicável, comentários e situação atual do portal.
+- Inclui no fim da primeira página um gráfico dos itens mais reprovados.
+  As contagens usam apenas a etapa selecionada e os critérios deste relatório;
+  azul distingue os critérios com disponibilidade reprovada e laranja, as
+  reprovações específicas com disponibilidade atendida. O denominador informa
+  em quantos critérios cada item foi efetivamente avaliado.
+- Aguarda o carregamento do conteúdo por até 30 segundos por padrão. Se o
+  prazo acabar, não salva uma tela incompleta como evidência: informa o item
+  e o endereço no PDF e no prompt, pedindo ao usuário uma foto junto com o
+  prompt entregue à IA. Rede continuamente ativa, sozinha, não impede a captura.
 - Registra URL e data reais das capturas e distingue falha de acesso,
   indisponibilidade, ausência de registros e inexistência declarada.
 - Confere páginas, destinos do sumário e presença dos comentários antes

@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import re
+from time import monotonic
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
@@ -30,28 +31,62 @@ def url_publica(url: str) -> bool:
 
 
 def aguardar_componentes(pagina: Any, segundos: int) -> dict[str, Any]:
-    """Espera rede, fontes, imagens e indicadores de carregamento com prazo finito."""
+    """Espera conteúdo estável dentro de um único prazo, sem confundir rede ativa com falha."""
     from playwright.sync_api import TimeoutError as Prazo
     avisos = []
     avisos_rede = []
+    inicio = monotonic()
+    prazo = inicio + segundos
+    restante = lambda: max(1, int((prazo - monotonic()) * 1000))
+    concluido = False
     try:
-        pagina.wait_for_load_state('domcontentloaded', timeout=segundos * 1000)
-        pagina.wait_for_load_state('networkidle', timeout=min(segundos * 1000, 12000))
+        pagina.wait_for_load_state('domcontentloaded', timeout=restante())
+        pagina.evaluate('window.__barcoProntaDesde = 0')
+        condicao = r"""() => {
+          const visivel = e => {
+            const r = e.getBoundingClientRect(), s = getComputedStyle(e);
+            return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+          };
+          const carregando = [...document.querySelectorAll(
+            '[aria-busy="true"],[data-loading="true"],[role="progressbar"]:not([aria-valuenow]),.p-skeleton,' +
+            '.p-datatable-loading-overlay,.p-datatable-mask,.p-progressspinner,.p-datatable-loading-icon'
+          )].some(visivel);
+          const aviso = [...document.querySelectorAll('span,p,td,button,div,[role="status"]')].some(e =>
+            !e.children.length && visivel(e) &&
+            /^(?:carregando|buscando|loading)(?:\s+(?:dados|documentos|informa[çc][õo]es|resultados|registros|conte[úu]do))?\s*[.!…]*$|^aguarde(?:\s+(?:um momento|por favor))?\s*[.!…]*$/i
+              .test((e.textContent || '').trim())
+          );
+          const imagens = [...document.images].filter(e => {
+            const r = e.getBoundingClientRect();
+            return visivel(e) && r.bottom > 0 && r.top < innerHeight;
+          }).every(i => i.complete && i.naturalWidth > 0);
+          const pronta = document.readyState === 'complete' && imagens && !carregando && !aviso &&
+            (!document.fonts || document.fonts.status === 'loaded');
+          if (!pronta) { window.__barcoProntaDesde = 0; return false; }
+          if (!window.__barcoProntaDesde) window.__barcoProntaDesde = performance.now();
+          return performance.now() - window.__barcoProntaDesde >= 500;
+        }"""
+        pagina.wait_for_function(condicao, timeout=restante(), polling=100)
+        concluido = True
     except Prazo:
-        avisos_rede.append('A rede não ficou ociosa; isso pode decorrer de conexões contínuas do portal.')
+        avisos.append(f'Não foi possível tirar a foto: o item não terminou de carregar em {segundos} segundos.')
+    if concluido and monotonic() < prazo:
+        try:
+            pagina.wait_for_load_state('networkidle', timeout=min(restante(), 1000))
+        except Prazo:
+            avisos_rede.append('A rede não ficou ociosa; isso pode decorrer de conexões contínuas do portal.')
+        try:
+            pagina.wait_for_function(condicao, timeout=restante(), polling=100)
+        except Prazo:
+            concluido = False
+            avisos.append(f'Não foi possível tirar a foto: o item não terminou de carregar em {segundos} segundos.')
     try:
-        pagina.wait_for_function("""() => document.readyState === 'complete' &&
-          [...document.images].every(i => i.complete) &&
-          ![...document.querySelectorAll('[aria-busy="true"],.p-skeleton,.p-datatable-loading-overlay,.p-progressspinner')]
-          .some(e => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden')""",
-          timeout=segundos * 1000)
-        pagina.evaluate('document.fonts.ready.then(() => true)')
+        texto = pagina.locator('body').inner_text(timeout=restante())
     except Prazo:
-        avisos.append('Ainda havia componente/imagem em carregamento no prazo configurado.')
-    pagina.wait_for_timeout(700)
-    texto = pagina.locator('body').inner_text(timeout=10000)
+        texto = ''
     erros = re.findall(r'.{0,60}(?:erro ao processar[^\n]*|não foi possível carregar[^\n]*|acesso negado[^\n]*).{0,80}', texto, re.I)
-    return {'avisos': avisos, 'avisos_rede': avisos_rede, 'erros_visiveis': erros, 'texto': texto}
+    return {'avisos': avisos, 'avisos_rede': avisos_rede, 'erros_visiveis': erros, 'texto': texto,
+            'carregamento_concluido': concluido, 'espera_segundos': segundos}
 
 
 def selecionar_documentos(pagina: Any, criterio: dict, limite: int) -> list[dict]:
@@ -119,22 +154,43 @@ class Capturador:
         self.verificar = verificar_cancelamento
         self.itens: dict[str, list[dict]] = {}
         self.pendencias: list[str] = []
+        self.solicitacoes_captura: list[dict] = []
         self.sequencia = 0
         self.cache: dict[str, list[dict]] = {}
         self.documentos_registrados: set[tuple[str, str]] = set()
 
-    def registrar_tela(self, pagina: Any, criterio: str, titulo: str, observacao: str = '') -> dict:
-        """Fotografa o estado real e salva o texto da mesma tela, com data e URL."""
+    def solicitar_captura(self, pagina: Any, criterio: str, titulo: str, motivo: str, url: str = '') -> None:
+        """Identifica a foto manual necessária, sem guardar uma tela incompleta como evidência."""
+        endereco = url or pagina.url
+        pedido = {'criterio_id': criterio, 'url': endereco, 'titulo': titulo,
+                  'motivo': motivo, 'consultado_em_iso': agora(), 'espera_segundos': self.opcoes.espera}
+        if not any(p['criterio_id'] == criterio and p['url'] == endereco and p['titulo'] == titulo
+                   for p in self.solicitacoes_captura):
+            self.solicitacoes_captura.append(pedido)
+        self.pendencias.append(f'{criterio}: {motivo} Abra {endereco}, aguarde carregar e envie uma foto junto com o prompt à IA.')
+
+    def registrar_tela(self, pagina: Any, criterio: str, titulo: str, observacao: str = '') -> dict | None:
+        """Fotografa somente após o carregamento; ao exceder o prazo, pede foto manual."""
         self.verificar()
         from PIL import Image
+        consulta = aguardar_componentes(pagina, self.opcoes.espera)
+        self.verificar()
+        if not consulta['carregamento_concluido']:
+            self.solicitar_captura(pagina, criterio, titulo, consulta['avisos'][0])
+            return None
         self.sequencia += 1
         nome = f'{criterio}-atual-{self.sequencia:03d}'
         arquivo = self.pasta / 'capturas' / f'{nome}.png'
         arquivo.parent.mkdir(parents=True, exist_ok=True)
-        consulta = aguardar_componentes(pagina, self.opcoes.espera)
         data = agora()
         # Telas muito longas são registradas por viewport; o texto integral fica no pacote.
-        pagina.screenshot(path=str(arquivo), full_page=False, animations='disabled')
+        try:
+            pagina.screenshot(path=str(arquivo), full_page=False, animations='disabled', timeout=5000)
+        except Exception:
+            self.verificar()
+            arquivo.unlink(missing_ok=True)
+            self.solicitar_captura(pagina, criterio, titulo, 'Não foi possível salvar a foto do item após o carregamento.')
+            return None
         salvar_json(arquivo.with_suffix('.json'), {'url': pagina.url, 'capturado_em_iso': data, **consulta})
         with Image.open(arquivo) as imagem:
             recorte = [0, 0, imagem.width, imagem.height]
@@ -211,8 +267,8 @@ class Capturador:
             alvo = novas[-1] if novas else pagina
             if not alvo.is_closed() and url_publica(alvo.url):
                 try:
-                    self.registrar_tela(alvo, criterio, 'Documento/detalhe consultado', titulo)
-                    abas = alvo.get_by_role('tab').all_text_contents()
+                    capturada = self.registrar_tela(alvo, criterio, 'Documento/detalhe consultado', titulo)
+                    abas = alvo.get_by_role('tab').all_text_contents() if capturada else []
                     nomes = [n.strip() for n in abas if re.search(r'document|anexo|gerais|detalh', n, re.I)][:3]
                     for nome in nomes:
                         self.verificar()
@@ -290,8 +346,8 @@ class Capturador:
                 pagina.get_by_role(papel, name=nome, exact=True).click(timeout=10000)
             else:
                 raise ValueError(f'Ação de consulta não reconhecida: {tipo}')
-            aguardar_componentes(pagina, self.opcoes.espera)
-            self.registrar_tela(pagina, criterio, acao.get('titulo') or f'Consulta: {nome}', 'Resultado da ação de consulta registrada no plano.')
+            if not self.registrar_tela(pagina, criterio, acao.get('titulo') or f'Consulta: {nome}', 'Resultado da ação de consulta registrada no plano.'):
+                break
 
     def testar_anos(self, pagina: Any, criterio: dict) -> None:
         """Testa até quatro exercícios quando o ano e o botão de filtro são reconhecíveis."""
@@ -328,7 +384,8 @@ class Capturador:
                 campo.click(timeout=5000)
                 pagina.get_by_role('option', name=ano, exact=True).click(timeout=5000)
             filtrar.first.click(timeout=5000)
-            self.registrar_tela(pagina, identificador, f'Consulta por exercício: {ano}', f'Resultado observado após selecionar {ano} e aplicar o filtro. A imagem não comprova disponibilidade na época da revisão.')
+            if not self.registrar_tela(pagina, identificador, f'Consulta por exercício: {ano}', f'Resultado observado após selecionar {ano} e aplicar o filtro. A imagem não comprova disponibilidade na época da revisão.'):
+                break
 
     def executar(self, plano: dict, criterios: list[dict]) -> tuple[dict, list[str]]:
         """Percorre critérios sequencialmente e persiste cada captura antes da próxima."""
@@ -352,7 +409,10 @@ class Capturador:
                             continue
                         # Deduplica consultas iguais neste mesmo processamento, mantendo o horário real.
                         if url in self.cache and not plano.get(identificador, {}).get('acoes'):
-                            self.itens.setdefault(identificador, []).extend([dict(item, id=f'{identificador}-reuso-{i}') for i, item in enumerate(self.cache[url])])
+                            for item in self.cache[url]:
+                                self.sequencia += 1
+                                self.itens.setdefault(identificador, []).append(
+                                    dict(item, id=f'{identificador}-reuso-{self.sequencia:03d}'))
                             continue
                         pagina = contexto.new_page()
                         inicio = len(self.itens.get(identificador, []))
@@ -363,17 +423,19 @@ class Capturador:
                                     self.registrar_pdf(resposta_pdf.body(), url, identificador, 'Documento indicado na evidência')
                                     self.cache[url] = self.itens.get(identificador, [])[inicio:]
                                     continue
-                            resposta = pagina.goto(url, wait_until='domcontentloaded', timeout=60000)
+                            resposta = pagina.goto(url, wait_until='domcontentloaded', timeout=self.opcoes.espera * 1000)
                             if resposta and 'application/pdf' in resposta.headers.get('content-type', ''):
                                 self.registrar_pdf(resposta.body(), resposta.url, identificador, 'Documento indicado na evidência')
                             else:
-                                self.registrar_tela(pagina, identificador, 'Página atual do portal')
+                                if not self.registrar_tela(pagina, identificador, 'Página atual do portal'):
+                                    continue
                                 if resposta and resposta.status >= 400:
                                     self.pendencias.append(f'{identificador}: página retornou HTTP {resposta.status}: {url}')
                                 candidato_atual = descobrir_caminho_atual(pagina, criterio)
                                 if candidato_atual and not pagina.get_by_role('button', name=re.compile('visualizar|detalhes', re.I)).count():
-                                    pagina.goto(candidato_atual, wait_until='domcontentloaded', timeout=60000)
-                                    self.registrar_tela(pagina, identificador, 'Caminho atual identificado no menu', 'Consulta adicional por um link real do menu relacionado ao critério; não comprova qual caminho foi acessado na revisão.')
+                                    pagina.goto(candidato_atual, wait_until='domcontentloaded', timeout=self.opcoes.espera * 1000)
+                                    if not self.registrar_tela(pagina, identificador, 'Caminho atual identificado no menu', 'Consulta adicional por um link real do menu relacionado ao critério; não comprova qual caminho foi acessado na revisão.'):
+                                        continue
                                 self.executar_acoes(pagina, plano.get(identificador, {}).get('acoes', []), identificador)
                                 candidatos = selecionar_documentos(pagina, criterio, self.opcoes.documentos_pagina)
                                 for candidato in candidatos:
@@ -384,16 +446,15 @@ class Capturador:
                                     except Exception as erro:
                                         self.verificar()
                                         self.pendencias.append(f'{identificador}: não foi possível concluir o teste automático dos anos ({type(erro).__name__}).')
-                            self.cache[url] = self.itens.get(identificador, [])[inicio:]
+                            novas_capturas = self.itens.get(identificador, [])[inicio:]
+                            if novas_capturas:
+                                self.cache[url] = novas_capturas
                         except Exception as erro:
                             self.verificar()
                             # Um erro de navegação nunca vira prova de inexistência de arquivo.
                             self.pendencias.append(f'{identificador}: falha de consulta ({type(erro).__name__}): {url}')
-                            if not pagina.is_closed() and pagina.url.startswith('http'):
-                                try:
-                                    self.registrar_tela(pagina, identificador, 'Consulta com limitação de acesso')
-                                except Exception:
-                                    pass
+                            self.solicitar_captura(pagina, identificador, 'Página atual do portal',
+                                                  f'Não foi possível tirar a foto deste item ({type(erro).__name__}): {url}.', url=url)
                         finally:
                             pagina.close()
                             salvar_json(self.pasta / 'capturas.json', {'itens': self.itens, 'pendencias': self.pendencias})

@@ -13,6 +13,29 @@ from pacote_codex import gerar_prompt, identificar_pdf, ler_dados_prompt, restau
 
 
 class TestePacoteCodex(unittest.TestCase):
+    def test_prompt_pede_as_fotos_manuais_com_criterio_e_endereco(self):
+        import pymupdf
+        with tempfile.TemporaryDirectory() as diretorio:
+            pasta = Path(diretorio)
+            original = pasta/'original.pdf'
+            with pymupdf.open() as doc:
+                doc.new_page()
+                doc.save(original)
+            contexto = {'entidade': 'Câmara de teste', 'sha256_origem': identificar_pdf(original)[0],
+                        'criterios': [{'criterio_id': '7.2', 'historico_imagens': []}],
+                        'solicitacoes_captura': [{'criterio_id': '7.2', 'titulo': 'Tabela de diárias',
+                            'url': 'https://portal.test/diarias', 'motivo': 'O item não carregou em 30 segundos.'}]}
+            prompt = gerar_prompt(pasta, contexto, original, pasta, pasta/'execucoes', pdf=original,
+                                  pdf_publicado=original, capturas={}, posicoes=[], modelo={})
+            texto = prompt.read_text(encoding='utf-8')
+            self.assertIn('Fotos que você precisa enviar junto com este prompt', texto)
+            self.assertIn('Critério 7.2: Tabela de diárias', texto)
+            self.assertIn('https://portal.test/diarias', texto)
+            self.assertIn('30 segundos', texto)
+            self.assertIn('envie as imagens junto com este', texto)
+            dados = ler_dados_prompt(prompt, contexto['sha256_origem'])
+            self.assertEqual(dados['contexto']['solicitacoes_captura'], contexto['solicitacoes_captura'])
+
     def test_prompt_recupera_imagem_do_pdf_sem_arquivos_auxiliares(self):
         import pymupdf
         from PIL import Image

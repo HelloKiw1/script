@@ -10,6 +10,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 from ambiente import ATRICON, ENTRADA, EXECUCOES, PASTA, agora, ler_json, salvar_json
 from capturador import Capturador, url_publica
@@ -32,7 +33,7 @@ class Opcoes:
     prompt: Path | None = None
     capturar: bool = True
     navegador_visivel: bool = False
-    espera: int = 25
+    espera: int = 30
     links_criterio: int = 3
     documentos_pagina: int = 3
     paginas_documento: int = 3
@@ -115,7 +116,9 @@ def montar_plano(dados: dict, documento: Any, gerador: Any) -> dict:
         ordenadas = sorted(mensagens, key=lambda m: ('link' not in m.get('tipo', '').lower(), 'avaliador' not in m.get('tipo', '').lower()))
         for mensagem in ordenadas:
             texto = json.dumps(mensagem, ensure_ascii=False)
-            urls.extend(re.findall(r'https?://[^\s<>"\\]+', texto))
+            # Um blob:https://... é um identificador temporário do navegador,
+            # não um endereço HTTP que possa ser recuperado removendo "blob:".
+            urls.extend(re.findall(r'(?<![\w:])https?://[^\s<>"\\]+', texto))
         for numero, limites in gerador.delimitar_criterio(documento, dados, criterio).items():
             pagina = documento[numero - 1]
             for link in pagina.get_links():
@@ -129,6 +132,9 @@ def montar_plano(dados: dict, documento: Any, gerador: Any) -> dict:
                 continue
             vistos.add(url)
             enderecos.append(url)
+        # Os links do histórico também incluem início e menu de transparência.
+        # Consulte primeiro a página/documento específico, antes do limite de URLs.
+        enderecos.sort(key=lambda url: urlsplit(url).path.rstrip('/') in {'', '/transparencia'})
         plano[identificador] = {'urls': enderecos, 'acoes': [], 'criterio': criterio['criterio']}
     return plano
 
@@ -171,7 +177,9 @@ def preparar_historico(dados: dict, documento: Any, gerador: Any, pasta: Path, v
                     centro = gerador.pymupdf.Point((palavra[0] + palavra[2]) / 2, (palavra[1] + palavra[3]) / 2)
                     if not any(r.contains(centro) for r in recortes):
                         faltantes.append(palavra[4])
-                if faltantes and gerador.normalizar(' '.join(faltantes)) not in dimensoes:
+                texto_faltante = gerador.normalizar(' '.join(faltantes))
+                rodape = re.fullmatch(r'programanacionaldetransparenciapublicapntprelatorioemitidoem\d{12}(?:\d{2})?', texto_faltante)
+                if faltantes and texto_faltante not in dimensoes and not rodape:
                     pendencias.append(f'{identificador}: texto do histórico fora dos blocos reconhecidos, página {numero}: {" ".join(faltantes)[:120]}')
                 for imagem in pagina.get_image_info():
                     area = gerador.pymupdf.Rect(imagem['bbox'])
@@ -182,7 +190,8 @@ def preparar_historico(dados: dict, documento: Any, gerador: Any, pasta: Path, v
             pagina_cartilha = criterio['pagina_cartilha']
             regra = '\n'.join(cartilha[n].get_text() for n in range(max(0, pagina_cartilha - 1), min(len(cartilha), pagina_cartilha + 2)))
             criterios.append({'criterio_id': identificador, 'criterio': criterio['criterio'], 'categoria': criterio['categoria'],
-                              'falhas_revisao': criterio['falhas'], 'mensagens': criterio.get('mensagens_evidencia', []),
+                              'etapa_resultado': dados['etapa_resultado'], 'falhas_etapa': criterio['falhas'], 'mensagens': criterio.get('mensagens_evidencia', []),
+                              **{f'validacoes_{etapa}': criterio.get(f'validacoes_{etapa}', []) for etapa in gerador.NOMES_ETAPAS},
                               'paginas_pdf': criterio['paginas_pdf'], 'historico_imagens': imagens,
                               'pagina_cartilha': pagina_cartilha, 'trecho_cartilha': regra})
     finally:
@@ -225,6 +234,8 @@ def conferir_pdf(caminho: Path, dados: dict, gerador: Any, pasta: Path) -> dict:
     miniaturas = []
     with gerador.pymupdf.open(caminho) as documento:
         texto = '\n'.join(p.get_text() for p in documento)
+        if 'Quais itens de verificação foram mais reprovados' not in documento[0].get_text():
+            erros.append('O gráfico de reprovações não está na primeira página.')
         for criterio in dados['reprovados']:
             identificador = criterio['criterio_id']
             if texto.count(f'Por que não foi atendido? - Critério {identificador}\n') != 1:
@@ -232,6 +243,8 @@ def conferir_pdf(caminho: Path, dados: dict, gerador: Any, pasta: Path) -> dict:
             destino = dados['_destinos_criterios'].get(identificador)
             if not destino or not 1 <= destino['pagina'] <= len(documento):
                 erros.append(f'Destino ausente no sumário: {identificador}')
+            elif 'Item de Verificação' not in documento[destino['pagina'] - 1].get_text():
+                erros.append(f'Tabela de verificação ausente na ficha: {identificador}')
         if dados['_linhas_sumario'] and min(l['pagina'] for l in dados['_linhas_sumario']) != 2:
             erros.append('O sumário não começa na segunda página.')
         for linha in dados['_linhas_sumario']:
@@ -320,8 +333,8 @@ class Processo:
         gerador.TEMPORARIOS.mkdir(exist_ok=True)
         self.informar(12, 'Lendo critérios e conferindo categorias na cartilha')
         dados = gerador.preparar_documento(arquivo, gerador.ler_classificacoes())
-        if dados.get('sem_revisao'):
-            raise ValueError('Este PDF não apresenta Revisão. O programa não usa outra etapa como substituta.')
+        etapa = gerador.NOMES_ETAPAS[dados['etapa_resultado']]
+        self.informar(13, f'Etapa utilizada: {etapa} (última disponível no PDF original)')
         if dados['divergencias_enunciado']:
             salvar_json(pasta / 'divergencias_enunciado.json', dados['divergencias_enunciado'])
             raise ValueError('Há enunciados diferentes da cartilha: ' + json.dumps(dados['divergencias_enunciado'][:5], ensure_ascii=False))
@@ -336,6 +349,7 @@ class Processo:
             salvar_json(plano_arquivo, plano_novo)
         plano = ler_json(plano_arquivo)
         contexto = {'versao': 1, 'entidade': dados['entidade_pdf'], 'questionario_id': dados['questionario_id'],
+                    'etapa_resultado': dados['etapa_resultado'], 'etapa_resultado_rotulo': etapa,
                     'sha256_origem': sha, 'arquivo_origem': 'original.pdf', 'criado_em': agora(), 'criterios': criterios}
         salvar_json(pasta / 'contexto.json', contexto)
         salvo = pasta / 'capturas.json'
@@ -345,18 +359,27 @@ class Processo:
             pacote = ler_dados_prompt(self.opcoes.prompt, sha)
             capturas = restaurar_capturas(pacote, pasta)
             pendencias_coleta = pacote['contexto'].get('pendencias_coleta', [])
+            # O histórico acaba de ser auditado novamente no mesmo original.
+            # Mantém os achados atuais, sem perpetuar alertas de extrações antigas.
+            pendencias_coleta = [p for p in pendencias_coleta if not re.search(
+                r': (?:texto do histórico fora dos blocos reconhecidos|imagem histórica fora dos blocos reconhecidos|não foram reconhecidos blocos de evidências do histórico)', p)]
+            solicitacoes_captura = pacote['contexto'].get('solicitacoes_captura', [])
             self.informar(60, 'Recuperando temporariamente as capturas incorporadas ao PDF, com as datas originais')
         elif self.opcoes.capturar and criterios:
             capturador = Capturador(pasta, self.opcoes, self.informar, self.verificar)
             capturas, pendencias_coleta = capturador.executar(plano, dados['reprovados'])
+            solicitacoes_captura = capturador.solicitacoes_captura
         else:
             capturas = {}
+            solicitacoes_captura = []
             pendencias_coleta = ['Captura do portal não executada nesta rodada.'] if criterios else []
         validar_capturas(pasta, capturas, criterios)
         for criterio in criterios:
             if not capturas.get(criterio['criterio_id']):
                 pendencias_coleta.append(f'{criterio["criterio_id"]}: sem captura atual do portal.')
         contexto['pendencias_coleta'] = list(dict.fromkeys(pendencias_historico + pendencias_coleta))
+        contexto['solicitacoes_captura'] = solicitacoes_captura
+        contexto['resumo_itens_verificacao'] = gerador.resumir_itens_verificacao(dados['reprovados'])
         salvar_json(pasta / 'contexto.json', contexto)
         salvar_json(salvo, {'sha256_origem': sha, 'itens': capturas, 'pendencias': pendencias_coleta})
         self.verificar()
@@ -388,8 +411,9 @@ class Processo:
         dados['_arquivo_capturas'] = pasta / 'capturas_pdf.json'
         dados['_pasta_capturas'] = pasta
         dados['_permitir_capturas_ausentes'] = True
+        dados['_solicitacoes_captura'] = solicitacoes_captura
         if pendencias:
-            dados['_aviso_editorial'] = 'PNTP 2026 | RASCUNHO - REVISÃO PENDENTE'
+            dados['_aviso_editorial'] = 'PNTP 2026 | RASCUNHO - REVISÃO EDITORIAL PENDENTE'
         self.verificar()
         self.informar(87, 'Gerando o PDF com identidade visual, histórico e sumário')
         gerado = pasta / 'gerado'
@@ -423,10 +447,11 @@ class Processo:
         # Os contatos de conferência são temporários; o resultado conserva a contagem.
         conferencia.pop('conferencia_visual', None)
         resultado = {'arquivo': str(destino.resolve()), 'pacote': str(destino.parent.resolve()), 'origem': str(arquivo),
+                     'etapa_resultado': dados['etapa_resultado'], 'etapa_resultado_rotulo': etapa,
                      'pre_pdf': str(destino.resolve()), 'somente_pdf_prompt': True,
                      'prompt': str(prompt_destino.resolve()),
                      'revisao_importada': self.opcoes.modo == 'importar', 'rascunho': bool(pendencias),
-                     'pendencias': pendencias, **conferencia}
+                     'pendencias': pendencias, 'solicitacoes_captura': solicitacoes_captura, **conferencia}
         if self.opcoes.resposta and self.opcoes.prompt:
             resposta_gerada = self.opcoes.prompt.with_name(self.opcoes.prompt.stem + '_resposta_ia.json')
             if self.opcoes.resposta.resolve() == resposta_gerada.resolve():

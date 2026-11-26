@@ -6,12 +6,13 @@ import os
 import tempfile
 import threading
 import unittest
+from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import patch
 
 from ambiente import salvar_json
 from capturador import url_publica
-from motor import Cancelado, Opcoes, Processo, listar_orgaos, minutas, validar_capturas
+from motor import Cancelado, Opcoes, Processo, listar_orgaos, minutas, preparar_historico, validar_capturas
 from revisao_ia import revisar, validar_resposta
 
 
@@ -83,6 +84,39 @@ class TesteIntegridade(unittest.TestCase):
         with self.assertRaises(ValueError):
             validar_resposta({**self.resposta, 'pendencias_resolvidas': {pendencia: 'Conferimos visualmente a imagem e queremos encerrar a pendência.'}},
                              {**self.contexto, 'pendencias_coleta': [pendencia]}, {})
+
+    def test_auditoria_distingue_rodape_institucional_de_comentario_omitido(self):
+        import pymupdf
+        import gerar_pdfs_barco
+        with tempfile.TemporaryDirectory() as diretorio:
+            pasta = Path(diretorio)
+            cartilha = pasta / 'cartilha.pdf'
+            with pymupdf.open() as manual:
+                manual.new_page().insert_text((50, 60), 'Regra do criterio')
+                manual.save(cartilha)
+            gerador = SimpleNamespace(pymupdf=pymupdf, CARTILHA=cartilha,
+                normalizar=gerar_pdfs_barco.normalizar, NOMES_ETAPAS=gerar_pdfs_barco.NOMES_ETAPAS,
+                delimitar_criterio=lambda *a: {1: (0, 842)},
+                extrair_blocos_evidencias=lambda *a: [(1, pymupdf.Rect(45, 85, 550, 170))])
+            criterio = {'criterio_id': '8.6', 'criterio': '8.6 Plano anual?', 'categoria': 'Recomendados',
+                        'falhas': ['Disponibilidade'], 'paginas_pdf': [1], 'pagina_cartilha': 1}
+            dados = {'reprovados': [criterio], 'criterios_validacao': [], 'etapa_resultado': 'validacao'}
+            for omitir in (False, True):
+                with self.subTest(comentario_omitido=omitir), pymupdf.open() as documento:
+                    pagina = documento.new_page()
+                    pagina.insert_text((50, 60), 'Evidências do Critério')
+                    pagina.insert_text((50, 110), 'Comentário do Validador: conferir o plano.')
+                    if omitir:
+                        pagina.insert_text((50, 220), 'O Avaliador apresentou uma nova manifestação relevante.')
+                    pagina.insert_text((50, 600), 'Programa Nacional de Transparência Pública - PNTP')
+                    pagina.insert_text((50, 615), 'Relatório emitido em 16/11/2026 16:21')
+                    historico, pendencias = preparar_historico(dados, documento, gerador, pasta, lambda: None)
+                    self.assertEqual(len(historico[0]['historico_imagens']), 1)
+                    if omitir:
+                        self.assertEqual(len(pendencias), 1)
+                        self.assertIn('nova manifestação relevante', pendencias[0])
+                    else:
+                        self.assertFalse(pendencias)
 
     def test_arquivo_externo_nao_pode_entrar_na_revisao(self) -> None:
         """Um manifesto editado não pode fazer a API receber arquivos fora do pacote."""

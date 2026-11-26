@@ -168,7 +168,8 @@ function renderizarEstado(estado) {
     const r = estado.resultado;
     const nome = r.arquivo.split(/[\\/]/).at(-1);
     $('nome-resultado').textContent = nome;
-    $('detalhes-resultado').textContent = `${r.paginas} páginas · ${r.pendencias.length ? `${r.pendencias.length} pendências de revisão` : 'Conferência concluída'}`;
+    $('detalhes-resultado').textContent = `${r.paginas} páginas${r.etapa_resultado_rotulo ? ` · Fonte: ${r.etapa_resultado_rotulo}` : ''} · ${r.pendencias.length ? `${r.pendencias.length} pendências de revisão` : 'Conferência concluída'}`;
+    if (r.solicitacoes_captura?.length) $('detalhes-resultado').textContent += ` · ${r.solicitacoes_captura.length} foto(s) manual(is) necessária(s): veja os endereços no prompt e envie as fotos junto com ele à IA.`;
     $('pasta-resultado').textContent = r.pacote;
     $('abrir-pdf').href = `/api/resultado/pdf?token=${encodeURIComponent(token)}`;
     $('abrir-prompt').href = `/api/resultado/prompt?token=${encodeURIComponent(token)}`;
